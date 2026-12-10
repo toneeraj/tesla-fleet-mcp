@@ -1,7 +1,9 @@
 """Hosted mode: the same four tools over HTTPS, behind GitHub sign-in.
 
 Layers, outermost first:
-  1. GitHub OAuth (FastMCP's GitHubProvider) proves who is calling.
+  1. GitHub OAuth (FastMCP's GitHubProvider, as OwnerGitHubProvider) proves who
+     is calling. claude.ai identifies itself with a URL client ID; if the server
+     cannot fetch that URL's document, a pinned copy of it is used instead.
   2. AllowlistGuard refuses every MCP request from any GitHub account not on
      the allowlist. GitHub sign-in alone would admit any GitHub user.
   3. CallGuard names the client (Claude Code, claude.ai, or something else such
@@ -24,6 +26,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from fastmcp.exceptions import AuthorizationError, ToolError
+from fastmcp.server.auth.providers.github import GitHubProvider
 from fastmcp.server.dependencies import get_access_token, get_http_request
 from fastmcp.server.middleware.middleware import CallNext, Middleware, MiddlewareContext
 from starlette.requests import Request
@@ -105,6 +108,72 @@ def _jwt_client_id(token: str) -> str | None:
         return json.loads(base64.urlsafe_b64decode(payload)).get("client_id")
     except (IndexError, ValueError):
         return None
+
+
+# ---- sign-in: URL client IDs ---------------------------------------------------
+
+CLAUDE_AI_CLIENT_ID = "https://claude.ai/oauth/mcp-oauth-client-metadata"
+
+# Pinned copies of client ID metadata documents, keyed by client ID URL.
+# claude.ai does not register with the server; its client ID is a URL, and the
+# sign-in proxy fetches that URL's document to learn where the sign-in may
+# return to. When that fetch fails (claude.ai unreachable from the server,
+# refused, redirected or slow), the proxy treats claude.ai as an unknown client
+# and shows "Client Not Registered". The live document always wins; the copy
+# below is used only when the fetch fails. It allows exactly one return address,
+# on claude.ai itself, so a sign-in code can only ever be handed back to claude.ai,
+# and the GitHub allowlist still decides who may use the server.
+# Copied from the live document on 2026-12-10.
+PINNED_CLIENT_METADATA: dict[str, dict[str, Any]] = {
+    CLAUDE_AI_CLIENT_ID: {
+        "client_id": CLAUDE_AI_CLIENT_ID,
+        "client_name": "Claude",
+        "client_uri": "https://claude.ai",
+        "redirect_uris": ["https://claude.ai/api/mcp/auth_callback"],
+        "grant_types": ["authorization_code", "refresh_token", "urn:ietf:params:oauth:grant-type:jwt-bearer"],
+        "response_types": ["code"],
+        "token_endpoint_auth_method": "none",
+    },
+}
+
+
+class OwnerGitHubProvider(GitHubProvider):
+    """GitHubProvider that still recognises claude.ai when its metadata document can't be fetched."""
+
+    def __init__(self, *args: Any, audit: AuditLog | None = None, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._audit = audit
+
+    async def get_client(self, client_id: str):  # type: ignore[override]
+        client = await super().get_client(client_id)
+        if client is not None or client_id not in PINNED_CLIENT_METADATA:
+            return client
+        pinned = self.pinned_client(client_id)
+        if pinned is not None and self._audit is not None:
+            self._audit.write("client_metadata_pinned", client=urlparse(client_id).hostname, client_ref=client_id)
+        return pinned
+
+    def pinned_client(self, client_id: str):
+        """Build the client the proxy would have built from the live document, from the pinned copy."""
+        manager = getattr(self, "_cimd_manager", None)
+        if manager is None or not manager.is_cimd_client_id(client_id):
+            return None
+        from fastmcp.server.auth.cimd import CIMDDocument
+        from fastmcp.server.auth.oauth_proxy.models import ProxyDCRClient
+
+        doc = CIMDDocument.model_validate(PINNED_CLIENT_METADATA[client_id])
+        return ProxyDCRClient(
+            client_id=client_id,
+            client_secret=None,
+            redirect_uris=None,
+            grant_types=doc.grant_types,
+            scope=doc.scope or manager.default_scope,
+            token_endpoint_auth_method=doc.token_endpoint_auth_method,
+            allowed_redirect_uri_patterns=manager.allowed_redirect_uri_patterns,
+            client_name=doc.client_name,
+            cimd_document=doc,
+            cimd_fetched_at=time.time(),
+        )
 
 
 class AllowlistGuard(Middleware):
@@ -268,8 +337,6 @@ def seed_tokens_once(token_path: Path, audit: AuditLog) -> bool:
 
 def build_server():
     """Assemble the hosted server from environment variables. Fails fast if any are missing."""
-    from fastmcp.server.auth.providers.github import GitHubProvider
-
     from .server import mcp
 
     required = ["GITHUB_CLIENT_ID", "GITHUB_CLIENT_SECRET", "PUBLIC_BASE_URL", "JWT_SIGNING_KEY", "ALLOWED_GITHUB_LOGINS"]
@@ -283,11 +350,12 @@ def build_server():
     seed_tokens_once(private_home() / "tokens.json", audit)
     limits = Limits.from_env()
 
-    auth = GitHubProvider(
+    auth = OwnerGitHubProvider(
         client_id=os.environ["GITHUB_CLIENT_ID"],
         client_secret=os.environ["GITHUB_CLIENT_SECRET"],
         base_url=os.environ["PUBLIC_BASE_URL"],
         jwt_signing_key=os.environ["JWT_SIGNING_KEY"],
+        audit=audit,
     )
     mcp.auth = auth
     mcp.add_middleware(AllowlistGuard(allowed, audit))

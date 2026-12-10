@@ -23,6 +23,16 @@ All routine tasks run from a browser. Nothing below needs a local machine except
 
 **Verify:** each client appears with the expected name (`claude-code`, `claude.ai`, `agent.meta.ai`). Addresses, codes and tokens appear as `<ip>` or `<redacted>`.
 
+## Fix "Client Not Registered" in claude.ai
+
+claude.ai does not register with the server. Its client ID is the address of a public document, and the server fetches that document at each new sign-in to learn where the sign-in may return to. If the fetch fails, the sign-in page says the client ID "was not found in the server's client registry".
+
+1. Run **Actions → Diagnose → Run workflow** and read `claude_ai_metadata_document`. `ok: true` means the server can reach the document; otherwise `error` says why (refused, redirected, timed out).
+2. If the fetch fails, the server falls back to a pinned copy of claude.ai's document (`PINNED_CLIENT_METADATA` in `tesla_fleet/remote.py`) and writes a `client_metadata_pinned` line to the audit log. Sign-in still works.
+3. If claude.ai changes its document (a new return address), update the pinned copy from the live document and deploy.
+
+**Verify:** in claude.ai, the connector reaches the server's consent page. Connector address: `https://tesla-fleet-mcp-toneeraj.fly.dev/mcp`.
+
 ## Connect a new client
 
 1. In the client, add a custom connector with URL `https://tesla-fleet-mcp-toneeraj.fly.dev/mcp` and no client ID or secret.
