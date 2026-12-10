@@ -10,7 +10,10 @@ readme = "README.md"
 license = { text = "MIT" }
 authors = [{ name = "Neeraj Singh" }]
 requires-python = ">=3.11"
-dependencies = ["httpx>=0.27", "fastmcp>=4.1", "uvicorn>=0.30"]
+# FastMCP is pinned exactly: each deploy rebuilds the image, and an unpinned
+# version would change the sign-in proxy without review. Upgrade deliberately;
+# tests/test_signin.py runs claude.ai's sign-in against the installed version.
+dependencies = ["httpx>=0.27", "fastmcp==4.1.0", "uvicorn>=0.30"]
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]
