@@ -5,6 +5,9 @@ Runs on the server (via `flyctl ssh console`) and prints one JSON document:
     redirect URIs, auth method, and a short client_id prefix
   - how many sign-in records exist at each stage of the OAuth flow
   - a sanitized audit-log summary (no IP addresses, no tokens)
+  - whether the server can fetch claude.ai's client ID metadata document, the
+    public JSON claude.ai identifies itself with instead of registering
+  - the installed FastMCP and MCP SDK versions
 
 It changes nothing. Output is safe for a public CI log: no secrets, codes,
 full client IDs or IP addresses.
@@ -129,6 +132,43 @@ def _audit(path: Path, last: int = 25) -> dict:
     }
 
 
+CLAUDE_AI_CLIENT_ID = "https://claude.ai/oauth/mcp-oauth-client-metadata"
+
+
+async def _metadata_document_check(url: str = CLAUDE_AI_CLIENT_ID) -> dict:
+    """Fetch a URL client ID's metadata document the way the sign-in proxy does.
+
+    If this fails, the proxy cannot recognise that client and shows
+    "Client Not Registered". Public document only; nothing is stored.
+    """
+    from fastmcp.server.auth.cimd import CIMDFetcher
+
+    try:
+        doc = await CIMDFetcher().fetch(url)
+    except Exception as exc:  # noqa: BLE001 - report, never raise
+        return {"url": url, "ok": False, "error_type": type(exc).__name__, "error": str(exc)[:300]}
+    return {
+        "url": url,
+        "ok": True,
+        "client_name": doc.client_name,
+        "redirect_uris": doc.redirect_uris,
+        "grant_types": doc.grant_types,
+        "token_endpoint_auth_method": doc.token_endpoint_auth_method,
+    }
+
+
+def _versions() -> dict:
+    from importlib.metadata import PackageNotFoundError, version
+
+    found = {}
+    for package in ("fastmcp", "fastmcp-slim", "mcp", "httpx", "httpx2"):
+        try:
+            found[package] = version(package)
+        except PackageNotFoundError:
+            continue
+    return found
+
+
 async def main() -> None:
     _load_process_env()
     from fastmcp.server.auth.providers.github import GitHubProvider
@@ -146,6 +186,8 @@ async def main() -> None:
         "oauth_stage_counts": _stage_counts(auth),
         "audit": _audit(private_home() / "audit.log"),
         "tesla_tokens_present": (private_home() / "tokens.json").exists(),
+        "claude_ai_metadata_document": await _metadata_document_check(),
+        "versions": _versions(),
     }
     print(json.dumps(report, indent=2, default=str))
 
